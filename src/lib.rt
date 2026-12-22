@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-skiplist`: Pure-Rattle Zero-`unsafe` Arena-Backed SkipList & MVCC Versioned SkipList.
+//!
+//! Provides an $O(\log N)$ deterministic PRNG SkipList (`SkipList<K, V>`) with sorted range
+//! scans (`range`) plus an `MvccSkipList<K, V>` supporting snapshot-isolated reads at logical
+//! timestamps (ideal for in-memory database MemTables and multi-version order books).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::cmp::Ordering;
+use std::vec::Vec;
+
+const MAX_LEVEL: usize = 16;
+
+struct Node<K, V> {
+    key: Option<K>,
+    val: Option<V>,
+    next: [Option<usize>; MAX_LEVEL],
+}
+
+/// Zero-`unsafe` arena-indexed SkipList with deterministic geometric level distribution.
+pub struct SkipList<K: Ord + Clone, V: Clone> {
+    nodes: Vec<Node<K, V>>,
+    head: usize,
+    level: usize,
+    len: usize,
+    rng_state: u64,
+}
+
+impl<K: Ord + Clone, V: Clone> SkipList<K, V> {
+    pub fn new() -> SkipList<K, V> {
+        let sentinel = Node {
+            key: None,
+            val: None,
+            next: [None; MAX_LEVEL],
+        };
+        SkipList {
+            nodes: vec![sentinel],
+            head: 0,
+            level: 1,
+            len: 0,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn random_level(&mut self) -> usize {
+        let mut lvl = 1usize;
+        while lvl < MAX_LEVEL {
+            // xorshift64*
+            let mut x = self.rng_state;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.rng_state = x;
+            let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            if (r & 3) != 0 {
+                break; // p = 1/4 branching factor
+            }
+            lvl += 1;
+        }
+        lvl
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> {
+        let mut cur = self.head;
+        for lv in (0..self.level).rev() {
+            while let Some(nxt) = self.nodes[cur].next[lv] {
+                match self.nodes[nxt].key.as_ref().unwrap().cmp(key) {
+                    Ordering::Less => cur = nxt,
+                    Ordering::Equal => return self.nodes[nxt].val.as_ref(),
+                    Ordering::Greater => break,
+                }
+            }
+        }
+        None
+    }
+
+    pub fn insert(&mut self, key: K, val: V) -> Option<V> {
+        let mut update = [0usize; MAX_LEVEL];
+        let mut cur = self.head;
+        for lv in (0..self.level).rev() {
+            while let Some(nxt) = self.nodes[cur].next[lv] {
+                if self.nodes[nxt].key.as_ref().unwrap() < &key {
+                    cur = nxt;
+                } else {
+                    break;
+                }
+            }
+            update[lv] = cur;
+        }
+        if let Some(nxt) = self.nodes[cur].next[0] {
+            if self.nodes[nxt].key.as_ref().unwrap() == &key {
+                let prev = self.nodes[nxt].val.replace(val);
+                return prev;
+            }
+        }
+        let new_lv = self.random_level();
+        if new_lv > self.level {
+            for slot in update.iter_mut().take(new_lv).skip(self.level) {
+                *slot = self.head;
+            }
+            self.level = new_lv;
+        }
+        let mut next = [None; MAX_LEVEL];
+        for lv in 0..new_lv {
+            next[lv] = self.nodes[update[lv]].next[lv];
+        }
+        let new_idx = self.nodes.len();
+        self.nodes.push(Node {
+            key: Some(key),
+            val: Some(val),
+            next,
+        });
+        for lv in 0..new_lv {
+            self.nodes[update[lv]].next[lv] = Some(new_idx);
+        }
+        self.len += 1;
+        None
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let mut update = [0usize; MAX_LEVEL];
+        let mut cur = self.head;
+        for lv in (0..self.level).rev() {
+            while let Some(nxt) = self.nodes[cur].next[lv] {
+                if self.nodes[nxt].key.as_ref().unwrap() < key {
+                    cur = nxt;
+                } else {
+                    break;
+                }
+            }
+            update[lv] = cur;
+        }
+        let target = self.nodes[cur].next[0]?;
+        if self.nodes[target].key.as_ref().unwrap() != key {
+            return None;
+        }
+        for lv in 0..self.level {
+            if self.nodes[update[lv]].next[lv] == Some(target) {
+                self.nodes[update[lv]].next[lv] = self.nodes[target].next[lv];
+            }
+        }
+        while self.level > 1 && self.nodes[self.head].next[self.level - 1].is_none() {
+            self.level -= 1;
+        }
+        self.len -= 1;
+        self.nodes[target].val.take()
+    }
+
+    /// Sorted range scan returning all `(key, value)` with `start_inclusive <= key < end_exclusive`.
+    pub fn range(&self, start_inclusive: &K, end_exclusive: &K) -> Vec<(K, V)> {
+        let mut out = Vec::new();
+        if start_inclusive >= end_exclusive {
+            return out;
+        }
+        let mut cur = self.head;
+        for lv in (0..self.level).rev() {
+            while let Some(nxt) = self.nodes[cur].next[lv] {
+                if self.nodes[nxt].key.as_ref().unwrap() < start_inclusive {
+                    cur = nxt;
+                } else {
+                    break;
+                }
+            }
+        }
+        let mut scan = self.nodes[cur].next[0];
+        while let Some(idx) = scan {
+            let k = self.nodes[idx].key.as_ref().unwrap();
+            if k >= end_exclusive {
+                break;
+            }
+            out.push((k.clone(), self.nodes[idx].val.as_ref().unwrap().clone()));
+            scan = self.nodes[idx].next[0];
+        }
+        out
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> Default for SkipList<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Multi-Version Concurrency Control (`MVCC`) SkipList keyed by `(key, Reverse(version_ts))`
+/// providing deterministic snapshot-isolated point reads at any historical timestamp.
+pub struct MvccSkipList<K: Ord + Clone, V: Clone> {
+    // Store `(key, u64::MAX - ts)` so newest version sorts first for each key!
+    inner: SkipList<(K, u64), Option<V>>,
+}
+
+impl<K: Ord + Clone, V: Clone> MvccSkipList<K, V> {
+    pub fn new() -> MvccSkipList<K, V> {
+        MvccSkipList {
+            inner: SkipList::new(),
+        }
+    }
+
+    pub fn put(&mut self, key: K, ts: u64, val: V) {
+        self.inner.insert((key, u64::MAX - ts), Some(val));
+    }
+
+    pub fn delete(&mut self, key: K, ts: u64) {
+        self.inner.insert((key, u64::MAX - ts), None);
+    }
+
+    /// Reads the latest committed version of `key` with `version_ts <= read_ts`.
+    pub fn get_at(&self, key: &K, read_ts: u64) -> Option<V> {
+        let start = (key.clone(), u64::MAX - read_ts);
+        let end = (key.clone(), u64::MAX);
+        // Check exact end key too via range up to (key, u64::MAX) plus direct check on ts=0
+        let rows = self.inner.range(&start, &end);
+        if let Some((_, v_opt)) = rows.first() {
+            return v_opt.clone();
+        }
+        self.inner.get(&end).and_then(|opt| opt.clone())
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> Default for MvccSkipList<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skiplist_insert_delete_range_and_mvcc_snapshot_reads() {
+        let mut sl: SkipList<u64, u64> = SkipList::new();
+        for i in (0u64..200).rev() {
+            assert_eq!(sl.insert(i * 5, i * 10), None);
+        }
+        assert_eq!(sl.len(), 200);
+        assert_eq!(sl.get(&250), Some(&500));
+        assert_eq!(sl.remove(&250), Some(500));
+        assert_eq!(sl.get(&250), None);
+
+        let r = sl.range(&100, &120);
+        assert_eq!(r, vec![(100, 200), (105, 210), (110, 220), (115, 230)]);
+
+        let mut mvcc: MvccSkipList<&str, u64> = MvccSkipList::new();
+        mvcc.put("px", 10, 10_000);
+        mvcc.put("px", 20, 10_500);
+        mvcc.delete("px", 30);
+        assert_eq!(mvcc.get_at(&"px", 5), None);
+        assert_eq!(mvcc.get_at(&"px", 15), Some(10_000));
+        assert_eq!(mvcc.get_at(&"px", 25), Some(10_500));
+        assert_eq!(mvcc.get_at(&"px", 35), None);
+    }
+}
